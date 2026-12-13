@@ -1,4 +1,4 @@
-// atmosphere · lyrics.rs · Lyrics lookup across providers (local, LRCLIB, Musixmatch, NetEase, Kugou, custom) with LRC parsing and caching.
+// atmosphere · lyrics.rs · Lyrics lookup across providers (local, LRCLIB, Musixmatch, NetEase, Kugou, custom) with LRC parsing, tidying and caching.
 use crate::engine::data_dir;
 use crate::library::hash;
 use crate::settings::Settings;
@@ -181,6 +181,65 @@ pub fn parse_yrc(text: &str) -> Vec<Line> {
         .collect()
 }
 
+static CREDIT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\s*(作词|作詞|作曲|编曲|編曲|词|詞|曲|制作人|製作人|监制|監製|混音|母带|母帶|和声|和聲|录音|錄音|吉他|贝斯|貝斯|鼓|弦乐|弦樂|出品|发行|發行|op|sp|isrc|lyrics|lyricist|lyrics by|written by|writers?|composers?|composed by|music by|producers?|produced by|mix(?:ed|ing)?(?: by)?|master(?:ed|ing)?(?: by)?|arrange(?:d|r|ment)?(?: by)?|engineers?|vocals? by)\s*[:：]").unwrap()
+});
+static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[[^\]]*\]").unwrap());
+static SPACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
+static BEFORE_MARK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+([,.!?;:…])").unwrap());
+static AFTER_COMMA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r",+(\p{L})").unwrap());
+static REPEAT_COMMA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r",{2,}").unwrap());
+static OPEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"([(\[{])\s+").unwrap());
+static CLOSE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+([)\]}])").unwrap());
+
+pub fn tidy_text(s: &str) -> String {
+    let s = TAG.replace_all(s, " ");
+    let s = SPACE.replace_all(&s, " ");
+    let s = BEFORE_MARK.replace_all(&s, "$1");
+    let s = REPEAT_COMMA.replace_all(&s, ",");
+    let s = AFTER_COMMA.replace_all(&s, ", $1");
+    let s = OPEN.replace_all(&s, "$1");
+    CLOSE.replace_all(&s, "$1").trim().to_string()
+}
+
+fn tidy_words(words: &mut Vec<Word>) {
+    for w in words.iter_mut() {
+        w.text = SPACE.replace_all(&TAG.replace_all(&w.text, ""), " ").into_owned();
+    }
+    words.retain(|w| !w.text.is_empty());
+    for i in 0..words.len() {
+        let prev_space = i == 0 || words[i - 1].text.ends_with(' ');
+        let mark = words[i].text.trim_start().starts_with([',', '.', '!', '?', ';', ':', '…']);
+        if prev_space || mark {
+            words[i].text = words[i].text.trim_start().to_string();
+            if mark && i > 0 {
+                let prev = words[i - 1].text.trim_end().to_string();
+                words[i - 1].text = prev;
+            }
+        }
+    }
+    if let Some(last) = words.last_mut() {
+        last.text = last.text.trim_end().to_string();
+    }
+    words.retain(|w| !w.text.is_empty());
+}
+
+pub fn tidy(mut l: Lyrics) -> Option<Lyrics> {
+    l.lines.retain(|line| !CREDIT.is_match(&line.text));
+    for line in l.lines.iter_mut() {
+        if !line.words.is_empty() {
+            tidy_words(&mut line.words);
+            line.text = line.words.iter().map(|w| w.text.as_str()).collect();
+        }
+        line.text = tidy_text(&line.text);
+        line.translation = line.translation.as_deref().map(tidy_text).filter(|t| !t.is_empty() && t != "//");
+    }
+    while l.lines.first().is_some_and(|x| x.text.is_empty()) {
+        l.lines.remove(0);
+    }
+    (l.instrumental || l.lines.iter().any(|x| !x.text.is_empty())).then_some(l)
+}
+
 fn build(provider: &str, lines: Vec<Line>, copyright: Option<String>) -> Option<Lyrics> {
     let lines: Vec<Line> = lines.into_iter().filter(|l| !l.text.trim().is_empty() || l.t.is_some()).collect();
     if lines.iter().all(|l| l.text.trim().is_empty()) {
@@ -188,7 +247,7 @@ fn build(provider: &str, lines: Vec<Line>, copyright: Option<String>) -> Option<
     }
     let synced = lines.iter().any(|l| l.t.is_some());
     let word_synced = lines.iter().any(|l| l.words.len() > 1);
-    Some(Lyrics { provider: provider.into(), synced, word_synced, lines, copyright, instrumental: false })
+    tidy(Lyrics { provider: provider.into(), synced, word_synced, lines, copyright, instrumental: false })
 }
 
 fn norm(s: &str) -> String {
@@ -432,7 +491,7 @@ pub async fn find(http: &reqwest::Client, settings: &Settings, raw: &Query, refr
     if !refresh {
         if let Some(c) = std::fs::read(&cpath).ok().and_then(|b| serde_json::from_slice::<Cached>(&b).ok()) {
             if c.lyrics.is_some() || now_s().saturating_sub(c.at) < CACHE_DAYS * 86400 {
-                return Ok(Found { lyrics: c.lyrics, tried, cached: true });
+                return Ok(Found { lyrics: c.lyrics.and_then(tidy), tried, cached: true });
             }
         }
     }
@@ -487,10 +546,19 @@ pub fn is_timed(text: &str) -> bool {
 }
 
 pub fn plain_text(text: &str) -> String {
-    if !is_timed(text) {
-        return text.trim().to_string();
+    if is_timed(text) {
+        return build("", parse_lrc(text), None).map(|l| l.lines.into_iter().map(|x| x.text).collect::<Vec<_>>().join("\n")).unwrap_or_default().trim().to_string();
     }
-    parse_lrc(text).into_iter().map(|l| l.text).collect::<Vec<_>>().join("\n")
+    text.lines()
+        .filter(|l| !CREDIT.is_match(l))
+        .filter_map(|l| {
+            let t = tidy_text(l);
+            (t.is_empty() == l.trim().is_empty()).then_some(t)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
 }
 
 pub fn to_lrc(l: &Lyrics) -> String {
@@ -579,6 +647,28 @@ mod tests {
         let l = f.lyrics.as_ref();
         println!("NetEase only: provider={:?} synced={:?} words={:?} lines={:?}", l.map(|x| &x.provider), l.map(|x| x.synced), l.map(|x| x.word_synced), l.map(|x| x.lines.len()));
         assert!(l.is_some_and(|x| x.synced));
+    }
+
+    #[test]
+    fn tidies_netease_style_lyrics() {
+        let raw = "[00:00.00]作词 : pvrz\n[00:01.00]作曲 : pvrz\n[00:13.45](Don't you wanna escape)\n[00:20.89]Escape\n[00:38.38]You  &  me tonight\n[00:40.64]Girl , it feels right\n[01:28.28]Got you girl,you're fine,,  mine\n[01:30.00][Chorus]\n[01:32.69]( Drive to pass the time )\n[01:35.86] We don't need a place in mind \n[02:00.87]";
+        let l = build("NetEase Cloud Music", parse_lrc(raw), None).unwrap();
+        let texts: Vec<&str> = l.lines.iter().map(|x| x.text.as_str()).collect();
+        assert_eq!(texts, ["(Don't you wanna escape)", "Escape", "You & me tonight", "Girl, it feels right", "Got you girl, you're fine, mine", "", "(Drive to pass the time)", "We don't need a place in mind", ""]);
+        assert_eq!(l.lines[0].t, Some(13450));
+        assert_eq!(tidy_text("Wait ... what ?! Hey , you ;ok"), "Wait... what?! Hey, you;ok");
+        assert_eq!(tidy_text("1,000 miles"), "1,000 miles");
+        let y = build("NetEase Cloud Music", parse_yrc("[1000,2000](1000,500,0)Hey (1500,500,0) , (1700,300,0)you  "), None).unwrap();
+        assert_eq!(y.lines[0].text, "Hey, you");
+        assert_eq!(y.lines[0].words.iter().map(|w| w.text.as_str()).collect::<String>(), "Hey, you");
+        let only_credits = build("x", parse_lrc("[00:00.00]作词 : pvrz\n[00:01.00]Written by: pvrz"), None);
+        assert!(only_credits.is_none());
+    }
+
+    #[test]
+    fn plain_copies_are_tidied_too() {
+        assert_eq!(plain_text("[00:00.00]作曲 : pvrz\n[00:20.89]Escape\n[00:40.64]Girl , it feels right"), "Escape\nGirl, it feels right");
+        assert_eq!(plain_text("作词 : pvrz\n[Chorus]\nEscape  with me\n\nNight , night"), "Escape with me\n\nNight, night");
     }
 
     #[test]
